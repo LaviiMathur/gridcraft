@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use gridcraft_model::{Preserved, PreservedXml, Sheet};
+use gridcraft_model::{IndirectReferenceSyntax, Preserved, PreservedXml, Sheet};
 
 use crate::read::Ctx;
 use crate::xml::{El, esc_attr};
@@ -42,6 +42,8 @@ const NS_MX: &str = "http://schemas.microsoft.com/office/mac/excel/2008/main";
 /// Excel needs it, with `<fileVersion>`, to trust the saved values (#799).
 pub(crate) const CALC_FEATURES_URI: &str = "{B58B0392-4F1F-4190-BB64-5DF3571DCE5F}";
 const NS_CALC_FEATURES: &str = "http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures";
+pub(crate) const LIBREOFFICE_CALC_URI: &str = "{7626C862-2A13-11E5-B345-FEFF819CDC9F}";
+const NS_LIBREOFFICE: &str = "http://schemas.libreoffice.org/";
 
 /// Kept workbook extensions.
 const WORKBOOK: &[Allowed] = &[
@@ -106,6 +108,54 @@ fn rebuild(ext: &El, table: &[Allowed]) -> Option<String> {
     Some(x)
 }
 
+/// Read the reference-string setting by namespace, independent of the prefix in the file.
+pub(crate) fn libreoffice_ref_syntax(workbook: &El, bytes: &[u8]) -> Option<IndirectReferenceSyntax> {
+    let list = workbook.child("extLst")?;
+    if list.kids("ext").filter(|ext| uri(ext).eq_ignore_ascii_case(LIBREOFFICE_CALC_URI)).count() != 1 {
+        return None;
+    }
+    // The ordinary workbook reader discards namespaces. Check only candidate workbooks again
+    // with the shared namespace-aware parser, so lookalike elements cannot gain this meaning.
+    let canonical = craft_xml::Canonical::new(&[
+        ("s", "http://schemas.openxmlformats.org/spreadsheetml/2006/main"),
+        ("s", "http://purl.oclc.org/ooxml/spreadsheetml/main"),
+        ("loext", NS_LIBREOFFICE),
+    ]);
+    let book = craft_xml::Options::canonical(&canonical).strict().parse(bytes).ok()?;
+    if book.name != "s:workbook" {
+        return None;
+    }
+    book.child("s:extLst")?.children("s:ext").find_map(|ext| {
+        if ext.attrs.len() != 1 || !ext.attr("uri")?.trim().eq_ignore_ascii_case(LIBREOFFICE_CALC_URI) || !ext.text().trim().is_empty() {
+            return None;
+        }
+        let child = ext.child("loext:extCalcPr")?;
+        if ext.elements().count() != 1 || child.attrs.len() != 1 || child.elements().next().is_some() || !child.text().trim().is_empty() {
+            return None;
+        }
+        let syntax = child.attr("stringRefSyntax")?.trim();
+        match syntax {
+            "ExcelA1" => Some(IndirectReferenceSyntax::ExcelA1),
+            "ExcelR1C1" => Some(IndirectReferenceSyntax::ExcelR1C1),
+            "CalcA1" => Some(IndirectReferenceSyntax::CalcA1),
+            "CalcA1ExcelA1" => Some(IndirectReferenceSyntax::CalcA1ExcelA1),
+            "Unspecified" => Some(IndirectReferenceSyntax::Unspecified),
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn reference_syntax_extension(syntax: IndirectReferenceSyntax) -> String {
+    let syntax = match syntax {
+        IndirectReferenceSyntax::ExcelA1 => "ExcelA1",
+        IndirectReferenceSyntax::ExcelR1C1 => "ExcelR1C1",
+        IndirectReferenceSyntax::CalcA1 => "CalcA1",
+        IndirectReferenceSyntax::CalcA1ExcelA1 => "CalcA1ExcelA1",
+        IndirectReferenceSyntax::Unspecified => "Unspecified",
+    };
+    format!(r#"<ext uri="{LIBREOFFICE_CALC_URI}" xmlns:loext="{NS_LIBREOFFICE}"><loext:extCalcPr stringRefSyntax="{syntax}"/></ext>"#)
+}
+
 /// The calcFeatures extension rebuilt: the feature names only.
 fn calc_features(ext: &El) -> Option<String> {
     let c = ext.child("calcFeatures")?;
@@ -149,7 +199,7 @@ fn warn_dropped(cx: &mut Ctx<'_>, owner: &str, list: &[String]) {
 /// ([`data_model_ext`]): keeping it must not reread the part against the package's byte budget,
 /// or a package whose earlier reads used the budget up would silently lose the declaration while
 /// the model part itself stays.
-pub(crate) fn keep_workbook(cx: &mut Ctx<'_>, data_model: Option<&str>, ext_lst: Option<&El>, p: &mut Preserved) {
+pub(crate) fn keep_workbook(cx: &mut Ctx<'_>, data_model: Option<&str>, ext_lst: Option<&El>, has_reference_syntax: bool, p: &mut Preserved) {
     let Some(list) = ext_lst else { return };
     let mut kept: Vec<String> = vec![];
     let mut lost = vec![];
@@ -173,7 +223,16 @@ pub(crate) fn keep_workbook(cx: &mut Ctx<'_>, data_model: Option<&str>, ext_lst:
             }
             continue;
         }
-        let x = if u.eq_ignore_ascii_case(CALC_FEATURES_URI) { calc_features(ext) } else { rebuild(ext, WORKBOOK) };
+        let x = if u.eq_ignore_ascii_case(CALC_FEATURES_URI) {
+            calc_features(ext)
+        } else if u.eq_ignore_ascii_case(LIBREOFFICE_CALC_URI) {
+            if !has_reference_syntax {
+                dropped(&mut lost, u);
+            }
+            continue;
+        } else {
+            rebuild(ext, WORKBOOK)
+        };
         match x {
             Some(x) => {
                 kept.push(u.to_string());

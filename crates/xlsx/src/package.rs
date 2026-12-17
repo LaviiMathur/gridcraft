@@ -111,19 +111,13 @@ impl<'a> Package<'a> {
     }
 
     pub fn read_xml(&mut self, part: &str) -> Result<Option<El>, IoError> {
-        Ok(self.read_xml_bytes(part)?.map(|(xml, _)| xml))
+        Ok(self.read_xml_with_source(part)?.map(|(xml, _)| xml))
     }
 
     /// Reads and parses a part, returning the bytes it was parsed from (the caller that must not
     /// read the part again keeps them, e.g. for the data model's declaration).
-    pub fn read_xml_bytes(&mut self, part: &str) -> Result<Option<(El, Vec<u8>)>, IoError> {
-        match self.read(part)? {
-            Some(b) => {
-                let xml = xml::parse(&b).map_err(|e| prefix(part, e))?;
-                Ok(Some((xml, b)))
-            }
-            None => Ok(None),
-        }
+    pub fn read_xml_with_source(&mut self, part: &str) -> Result<Option<(El, Vec<u8>)>, IoError> {
+        self.read(part)?.map(|bytes| xml::parse(&bytes).map(|xml| (xml, bytes)).map_err(|e| prefix(part, e))).transpose()
     }
 
     /// Relationships of a part (`xl/workbook.xml` → `xl/_rels/workbook.xml.rels`). Missing or
@@ -146,7 +140,7 @@ pub fn oversized_part(bytes: &[u8]) -> Option<(String, u64)> {
     craft_opc::declared_oversized(bytes, &LIMITS)
 }
 
-fn prefix(part: &str, e: IoError) -> IoError {
+pub(crate) fn prefix(part: &str, e: IoError) -> IoError {
     match e {
         IoError::Xml(m) => IoError::Xml(format!("{part}: {m}")),
         o => o,
